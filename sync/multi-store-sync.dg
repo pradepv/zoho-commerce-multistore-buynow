@@ -1,0 +1,1636 @@
+
+// =====================================================
+// MULTI-STORE PRODUCT + COMPOSITE SYNC  (v2.3)
+// Source : Checkout store (SOURCE_ORG_ID)
+// Targets: one checkbox per store on the source item
+//
+// Handles:
+//   - Single products
+//   - Multi-variant products (all variants, attributes, per-variant custom fields)
+//       * variants removed in source -> marked INACTIVE in target
+//   - Composite items (bundles)
+//       * component products that already exist in the target (by SKU) are re-synced
+//       * components missing in the target are NOT created; the bundle is built
+//         with the components that were found, and the missing ones are logged
+//
+// v2.2 changes:
+//   - Trigger accepts a plain ID OR a full record map (works from workflows and
+//     from manual "Execute" with an ID). The raw trigger is logged as RAW TRIGGER.
+//   - skipFieldAPIs: custom fields that are never copied (e.g. cf_product_url,
+//     which points to the source website).
+//
+// v2.3 changes:
+//   - Buy Now link: every target variant (and bundle) gets cf_product_url =
+//     https://checkout-store.example.com/products/<handle>/<product id>?variant=<variant id>
+//     (same format as the Store A store; /products/<handle> alone is a 404).
+//     The target PDP "Buy Now" opens this link and Checkout store's footer receiver
+//     puts exactly that variant in the cart. (The SOURCE value of cf_product_url is
+//     still never copied - this link is built fresh for every store.)
+//
+// SETUP: paste this same script into TWO workflows:
+//   1) Products workflow        -> TRIGGER RECORD: triggerRecord = itemgroup;
+//   2) Composite Items workflow -> TRIGGER RECORD: use THAT function's argument
+//                                  name, e.g. triggerRecord = compositeitem;
+//   Both workflows must run "On Create or Edit".
+// The script detects by itself whether the ID is a composite item or a product.
+// =====================================================
+// ---------------- CONFIG ----------------
+sourceOrgID = "SOURCE_ORG_ID";
+apiBase = "https://commerce.zoho.com/store/api/v1/";
+// ---- Add / remove target stores here ----
+targetStores = List();
+targetStores.add({"name":"Store A","org_id":"STORE_A_ORG_ID","sync_field":"cf_store_a_sync"});
+targetStores.add({"name":"Store B","org_id":"STORE_B_ORG_ID","sync_field":"cf_store_b_sync"});
+targetStores.add({"name":"Store C","org_id":"STORE_C_ORG_ID","sync_field":"cf_store_c_sync"});
+syncFieldAPIs = List();
+for each  ts in targetStores
+{
+	syncFieldAPIs.add(ts.get("sync_field"));
+}
+// Custom fields that are NEVER copied to target stores (remove an entry to sync it again)
+skipFieldAPIs = {"cf_product_url"};
+// Buy Now link written into every target store (v2.3)
+// productURLFieldAPI     : API name of the URL field in the TARGET stores (create it there if missing)
+// checkoutProductBase : Checkout store product page address; the product's URL handle is added to it
+productURLFieldAPI = "cf_product_url";
+checkoutProductBase = "https://checkout-store.example.com/products/";
+// Custom-field file transfer (attachment fields such as cf_user_manual)
+fileFieldTypes = {"attachment"};
+docDownloadBaseURL = "https://commerce.zoho.com/store/api/v1/documents/";
+docUploadURL = "https://commerce.zoho.com/store/api/v1/documents";
+docUploadParam = "document";
+imageDownloadBase = "https://commerce.zoho.com/store/DocTemplates_ItemImage_";
+// Image upload path for composite items (composite_item_id is also its product group id).
+// If composite gallery uploads fail in the log, try "compositeitems/".
+compositeImageUploadPath = "products/";
+// Max pages scanned (200 per page). If a store has more, sync is SKIPPED for that store
+// instead of risking a duplicate product.
+pageList = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25};
+categoryPageList = {1,2,3,4,5};
+attrIndexes = {"1","2","3"};
+packageKeys = {"length","width","height","weight"};
+// ---------------- TRIGGER RECORD ----------------
+// Products workflow: itemgroup | Composite Items workflow: that function's argument name
+triggerRecord = itemgroup;
+// =====================================================
+// 1. GET TRIGGERED ID (accepts a plain ID or a record map)
+// =====================================================
+info "RAW TRIGGER: " + triggerRecord;
+triggerID = "";
+if(triggerRecord != null)
+{
+	rawText = triggerRecord.toString().trim();
+	if(rawText.matches("[0-9]+"))
+	{
+		// Workflow / manual run passed just the ID
+		triggerID = rawText;
+	}
+	else
+	{
+		recMap = rawText.toMap();
+		if(recMap != null)
+		{
+			// Some workflows wrap the record: {"composite_item":{...}} / {"item":{...}}
+			if(recMap.get("composite_item") != null)
+			{
+				recMap = recMap.get("composite_item");
+			}
+			else if(recMap.get("item") != null)
+			{
+				recMap = recMap.get("item");
+			}
+			idKeys = {"composite_item_id","group_id","product_id","id","item_id"};
+			for each  k in idKeys
+			{
+				if(triggerID == "" && recMap.get(k) != null)
+				{
+					triggerID = recMap.get(k).toString().trim();
+				}
+			}
+		}
+	}
+}
+if(triggerID == "")
+{
+	info "SYNC STOPPED: Could not find an ID in the trigger record (see RAW TRIGGER above).";
+	return;
+}
+info "TRIGGERED SOURCE ID: " + triggerID;
+sourceHeaders = Map();
+sourceHeaders.put("X-com-zoho-store-organizationid",sourceOrgID);
+// =====================================================
+// 2. DETECT: COMPOSITE ITEM OR PRODUCT?
+// =====================================================
+isComposite = false;
+sourceComposite = Map();
+compositeCheckResp = invokeurl
+[
+	url :apiBase + "compositeitems/" + triggerID
+	type :GET
+	headers:sourceHeaders
+	connection:"commerce_sync"
+];
+if(ifnull(compositeCheckResp.get("code"),-1) == 0 && compositeCheckResp.get("composite_item") != null)
+{
+	checkComp = compositeCheckResp.get("composite_item");
+	checkMapped = checkComp.get("mapped_items");
+	if(checkMapped != null && checkMapped.size() > 0)
+	{
+		isComposite = true;
+		sourceComposite = checkComp;
+	}
+}
+srcEditCache = Map();
+checkboxFieldLists = List();
+if(isComposite == true)
+{
+	info "TYPE: COMPOSITE ITEM - " + ifnull(sourceComposite.get("name"),"");
+	checkboxFieldLists.add(ifnull(sourceComposite.get("custom_fields"),List()));
+}
+else
+{
+	triggerProductResp = invokeurl
+	[
+		url :apiBase + "products/editpage?product_id=" + triggerID
+		type :GET
+		headers:sourceHeaders
+		connection:"commerce_sync"
+	];
+	if(ifnull(triggerProductResp.get("code"),-1) != 0)
+	{
+		info "SOURCE PRODUCT FETCH FAILED:";
+		info triggerProductResp;
+		return;
+	}
+	srcEditCache.put(triggerID,triggerProductResp);
+	info "TYPE: PRODUCT - " + ifnull(triggerProductResp.get("product").get("name"),"");
+	trigVariants = triggerProductResp.get("product").get("variants");
+	if(trigVariants != null)
+	{
+		for each  tv in trigVariants
+		{
+			checkboxFieldLists.add(ifnull(tv.get("custom_fields"),List()));
+		}
+	}
+}
+// =====================================================
+// 3. WHICH STORES ARE TICKED?  (ticked on the composite, or on ANY variant of the product)
+// =====================================================
+checkedFields = List();
+for each  cfList in checkboxFieldLists
+{
+	for each  cbField in cfList
+	{
+		checkAPI = ifnull(cbField.get("api_name"),"").toString();
+		if(syncFieldAPIs.contains(checkAPI) && ifnull(cbField.get("value"),false).toString() == "true" && !checkedFields.contains(checkAPI))
+		{
+			checkedFields.add(checkAPI);
+		}
+	}
+}
+enabledStores = List();
+enabledStoreNames = List();
+for each  ts in targetStores
+{
+	if(checkedFields.contains(ts.get("sync_field")))
+	{
+		enabledStores.add(ts);
+		enabledStoreNames.add(ts.get("name"));
+	}
+}
+if(enabledStores.size() == 0)
+{
+	info "SYNC SKIPPED: No store sync checkbox is ticked (" + syncFieldAPIs + ").";
+	return;
+}
+info "STORES TO SYNC: " + enabledStoreNames;
+// =====================================================
+// 4. BUILD THE LIST OF SOURCE PRODUCTS TO SYNC
+//    Product trigger   -> that product
+//    Composite trigger -> the products that contain the component SKUs
+// =====================================================
+productQueue = List();
+componentList = List();
+compositeSKU = "";
+if(isComposite == true)
+{
+	compositeSKU = ifnull(sourceComposite.get("sku"),"").toString();
+	if(compositeSKU == "")
+	{
+		info "SYNC SKIPPED: Source composite item has no SKU.";
+		return;
+	}
+	componentSKUs = List();
+	for each  mi in sourceComposite.get("mapped_items")
+	{
+		compSKU = ifnull(mi.get("sku"),"").toString();
+		compItem = Map();
+		compItem.put("sku",compSKU);
+		compItem.put("name",ifnull(mi.get("name"),"").toString());
+		compItem.put("quantity",ifnull(mi.get("quantity"),1));
+		componentList.add(compItem);
+		if(compSKU != "")
+		{
+			componentSKUs.add(compSKU);
+		}
+	}
+	// Find the source product (group) of every component SKU
+	srcPIDBySKU = Map();
+	srcScanMore = true;
+	for each  pg in pageList
+	{
+		if(srcScanMore == true && srcPIDBySKU.size() < componentSKUs.size())
+		{
+			srcListResp = invokeurl
+			[
+				url :apiBase + "products?per_page=200&page=" + pg + "&filter_by=Status.All"
+				type :GET
+				headers:sourceHeaders
+				connection:"commerce_sync"
+			];
+			if(ifnull(srcListResp.get("code"),-1) == 0)
+			{
+				for each  sp in ifnull(srcListResp.get("products"),List())
+				{
+					spID = ifnull(sp.get("product_id"),"").toString();
+					for each  sv in ifnull(sp.get("variants"),List())
+					{
+						svSKU = ifnull(sv.get("sku"),"").toString();
+						if(svSKU != "" && componentSKUs.contains(svSKU) && !srcPIDBySKU.containsKey(svSKU))
+						{
+							srcPIDBySKU.put(svSKU,spID);
+							if(!productQueue.contains(spID))
+							{
+								productQueue.add(spID);
+							}
+						}
+					}
+				}
+				srcHasMore = false;
+				if(srcListResp.get("page_context") != null)
+				{
+					srcHasMore = ifnull(srcListResp.get("page_context").get("has_more_page"),false);
+				}
+				if(srcHasMore != true)
+				{
+					srcScanMore = false;
+				}
+			}
+			else
+			{
+				info "SOURCE PRODUCT LIST FAILED (page " + pg + "):";
+				info srcListResp;
+				srcScanMore = false;
+			}
+		}
+	}
+	for each  cs in componentSKUs
+	{
+		if(!srcPIDBySKU.containsKey(cs))
+		{
+			info "WARNING: component SKU " + cs + " was not found as a product in Checkout store.";
+		}
+	}
+	info "COMPONENT PRODUCTS TO RE-SYNC: " + productQueue.size() + " of " + componentList.size() + " components";
+}
+else
+{
+	productQueue.add(triggerID);
+}
+// =====================================================
+// 5. LOAD SOURCE PRODUCT DATA (read once, reused for every store)
+// =====================================================
+srcSKUByPID = Map();
+srcProducts = List();
+for each  qPID in productQueue
+{
+	spResp = srcEditCache.get(qPID);
+	if(spResp == null)
+	{
+		spResp = invokeurl
+		[
+			url :apiBase + "products/editpage?product_id=" + qPID
+			type :GET
+			headers:sourceHeaders
+			connection:"commerce_sync"
+		];
+	}
+	if(ifnull(spResp.get("code"),-1) != 0)
+	{
+		info "SOURCE PRODUCT FETCH FAILED (" + qPID + "):";
+		info spResp;
+	}
+	else
+	{
+		sProd = spResp.get("product");
+		sVariants = ifnull(sProd.get("variants"),List());
+		sSKUs = List();
+		for each  sv in sVariants
+		{
+			svSKU = ifnull(sv.get("sku"),"").toString();
+			if(svSKU != "")
+			{
+				sSKUs.add(svSKU);
+			}
+		}
+		if(sSKUs.size() == 0)
+		{
+			info "SKIPPED source product " + qPID + ": no variant has a SKU.";
+		}
+		else
+		{
+			srcSKUByPID.put(qPID,sSKUs.get(0));
+			sp = Map();
+			sp.put("product_id",qPID);
+			sp.put("name",ifnull(sProd.get("name"),"").toString());
+			sp.put("url",ifnull(sProd.get("url"),"").toString());
+			sp.put("brand",ifnull(sProd.get("brand"),"").toString());
+			sp.put("short",ifnull(sProd.get("product_short_description"),"").toString());
+			sDesc = ifnull(sProd.get("product_description"),"").toString();
+			sDesc = sDesc.replaceAll("src=\"/products/","src=\"https://checkout-store.example.com/products/");
+			sp.put("desc",sDesc);
+			sp.put("seo_title",ifnull(sProd.get("seo_title"),"").toString());
+			sp.put("seo_keyword",ifnull(sProd.get("seo_keyword"),"").toString());
+			sp.put("seo_description",ifnull(sProd.get("seo_description"),"").toString());
+			sp.put("show_in_storefront",ifnull(sProd.get("show_in_storefront"),true));
+			sp.put("is_returnable",ifnull(sProd.get("is_returnable"),false));
+			sp.put("variant_type",ifnull(sProd.get("variant_type"),"inventory").toString());
+			sp.put("attribute_name1",ifnull(sProd.get("attribute_name1"),"").toString());
+			sp.put("attribute_name2",ifnull(sProd.get("attribute_name2"),"").toString());
+			sp.put("attribute_name3",ifnull(sProd.get("attribute_name3"),"").toString());
+			sp.put("variants",sVariants);
+			sp.put("skus",sSKUs);
+			// Category
+			sCatName = "";
+			sCat = sProd.get("category");
+			if(sCat != null)
+			{
+				sCatName = ifnull(sCat.get("category_name"),ifnull(sCat.get("name"),"")).toString();
+			}
+			if(sCatName == "")
+			{
+				sCatName = ifnull(sProd.get("category_name"),"").toString();
+			}
+			sp.put("category_name",sCatName);
+			// Tags
+			sTags = List();
+			for each  sTag in ifnull(sProd.get("tags"),List())
+			{
+				tagName = ifnull(sTag.get("tag_name"),"").toString();
+				if(tagName != "")
+				{
+					sTags.add(tagName);
+				}
+			}
+			sp.put("tags",sTags);
+			// Gallery images
+			sDocs = sProd.get("documents");
+			if(sDocs == null || sDocs.size() == 0)
+			{
+				sDocs = spResp.get("documents");
+			}
+			sp.put("documents",ifnull(sDocs,List()));
+			// Related items (raw; resolved to SKUs below)
+			sRecs = sProd.get("product_recommendations");
+			if(sRecs == null || sRecs.size() == 0)
+			{
+				sRecs = spResp.get("product_recommendations");
+			}
+			sp.put("recs",ifnull(sRecs,List()));
+			srcProducts.add(sp);
+		}
+	}
+}
+if(isComposite == false && srcProducts.size() == 0)
+{
+	info "SYNC STOPPED: source product could not be loaded.";
+	return;
+}
+// ---- Resolve related items to SKUs (products and composites) ----
+anyRelated = false;
+recSources = List();
+for each  sp in srcProducts
+{
+	recSources.add(sp.get("recs"));
+}
+if(isComposite == true)
+{
+	recSources.add(ifnull(sourceComposite.get("product_recommendations"),List()));
+}
+srcRecNameByPID = Map();
+for each  recList in recSources
+{
+	for each  recEntry in recList
+	{
+		recPID = ifnull(recEntry.get("recommended_product_id"),"").toString();
+		if(ifnull(recEntry.get("type"),"").toString() == "related_products" && recPID != "")
+		{
+			anyRelated = true;
+			if(!srcSKUByPID.containsKey(recPID))
+			{
+				recSKUValue = "";
+				recNameValue = recPID;
+				recResp = invokeurl
+				[
+					url :apiBase + "products/editpage?product_id=" + recPID
+					type :GET
+					headers:sourceHeaders
+					connection:"commerce_sync"
+				];
+				if(ifnull(recResp.get("code"),-1) == 0)
+				{
+					recNameValue = ifnull(recResp.get("product").get("name"),recPID).toString();
+					recVars = recResp.get("product").get("variants");
+					if(recVars != null && recVars.size() > 0)
+					{
+						recSKUValue = ifnull(recVars.get(0).get("sku"),"").toString();
+					}
+				}
+				else
+				{
+					// maybe the related item is a composite
+					recCompResp = invokeurl
+					[
+						url :apiBase + "compositeitems/" + recPID
+						type :GET
+						headers:sourceHeaders
+						connection:"commerce_sync"
+					];
+					if(ifnull(recCompResp.get("code"),-1) == 0 && recCompResp.get("composite_item") != null)
+					{
+						recNameValue = ifnull(recCompResp.get("composite_item").get("name"),recPID).toString();
+						recSKUValue = ifnull(recCompResp.get("composite_item").get("sku"),"").toString();
+					}
+				}
+				srcSKUByPID.put(recPID,recSKUValue);
+				srcRecNameByPID.put(recPID,recNameValue);
+			}
+		}
+	}
+}
+// =====================================================
+// 6. SYNC TO EACH TICKED STORE
+// =====================================================
+storeSummaries = List();
+for each  targetStore in enabledStores
+{
+	storeName = targetStore.get("name").toString();
+	targetOrgID = targetStore.get("org_id").toString();
+	info "==================== SYNCING TO " + storeName + " (" + targetOrgID + ") ====================";
+	targetHeaders = Map();
+	targetHeaders.put("X-com-zoho-store-organizationid",targetOrgID);
+	targetWriteHeaders = Map();
+	targetWriteHeaders.put("X-com-zoho-store-organizationid",targetOrgID);
+	targetWriteHeaders.put("Content-Type","application/json");
+	// ---------------------------------------------
+	// 6A. SCAN ALL TARGET PRODUCTS (SKU -> product / variant, prefer ACTIVE when duplicated)
+	// ---------------------------------------------
+	tgtProductBySKU = Map();
+	tgtVariantBySKU = Map();
+	tgtActiveBySKU = Map();
+	anyTargetProductID = "";
+	searchFailed = false;
+	moreSearch = true;
+	for each  pg in pageList
+	{
+		if(moreSearch == true)
+		{
+			tListResp = invokeurl
+			[
+				url :apiBase + "products?per_page=200&page=" + pg + "&filter_by=Status.All"
+				type :GET
+				headers:targetHeaders
+				connection:"commerce_sync"
+			];
+			if(ifnull(tListResp.get("code"),-1) == 0)
+			{
+				for each  tp in ifnull(tListResp.get("products"),List())
+				{
+					tpID = ifnull(tp.get("product_id"),"").toString();
+					tpActive = ifnull(tp.get("status"),"").toString() == "active";
+					if(anyTargetProductID == "")
+					{
+						anyTargetProductID = tpID;
+					}
+					for each  tv in ifnull(tp.get("variants"),List())
+					{
+						tvSKU = ifnull(tv.get("sku"),"").toString();
+						if(tvSKU != "" && (!tgtProductBySKU.containsKey(tvSKU) || tpActive == true && tgtActiveBySKU.get(tvSKU) == false))
+						{
+							tgtProductBySKU.put(tvSKU,tpID);
+							tgtVariantBySKU.put(tvSKU,ifnull(tv.get("variant_id"),"").toString());
+							tgtActiveBySKU.put(tvSKU,tpActive);
+						}
+					}
+				}
+				tHasMore = false;
+				if(tListResp.get("page_context") != null)
+				{
+					tHasMore = ifnull(tListResp.get("page_context").get("has_more_page"),false);
+				}
+				if(tHasMore != true)
+				{
+					moreSearch = false;
+				}
+			}
+			else
+			{
+				info storeName + " PRODUCT SEARCH FAILED (page " + pg + "):";
+				info tListResp;
+				searchFailed = true;
+				moreSearch = false;
+			}
+		}
+	}
+	if(moreSearch == true)
+	{
+		// Ran out of pages before the end of the list -> SKU could be on a later page
+		info storeName + ": more than " + pageList.size() * 200 + " products - increase pageList.";
+		searchFailed = true;
+	}
+	// ---------------------------------------------
+	// 6A-2. SCAN TARGET COMPOSITE ITEMS (needed for bundles and related items)
+	// ---------------------------------------------
+	tgtCompositeBySKU = Map();
+	if(searchFailed == false && (isComposite == true || anyRelated == true))
+	{
+		moreComp = true;
+		for each  pg in pageList
+		{
+			if(moreComp == true)
+			{
+				tCompResp = invokeurl
+				[
+					url :apiBase + "compositeitems?per_page=200&page=" + pg + "&filter_by=Status.All"
+					type :GET
+					headers:targetHeaders
+					connection:"commerce_sync"
+				];
+				if(ifnull(tCompResp.get("code"),-1) == 0)
+				{
+					for each  tc in ifnull(tCompResp.get("composite_items"),List())
+					{
+						tcSKU = ifnull(tc.get("sku"),"").toString();
+						tcActive = ifnull(tc.get("status"),"").toString() == "active";
+						if(tcSKU != "" && (!tgtCompositeBySKU.containsKey(tcSKU) || tcActive == true))
+						{
+							tgtCompositeBySKU.put(tcSKU,ifnull(tc.get("composite_item_id"),"").toString());
+						}
+					}
+					tcHasMore = false;
+					if(tCompResp.get("page_context") != null)
+					{
+						tcHasMore = ifnull(tCompResp.get("page_context").get("has_more_page"),false);
+					}
+					if(tcHasMore != true)
+					{
+						moreComp = false;
+					}
+				}
+				else
+				{
+					info storeName + " COMPOSITE SEARCH FAILED (page " + pg + "):";
+					info tCompResp;
+					moreComp = false;
+					if(isComposite == true)
+					{
+						searchFailed = true;
+					}
+				}
+			}
+		}
+		if(moreComp == true && isComposite == true)
+		{
+			searchFailed = true;
+		}
+	}
+	if(searchFailed == true)
+	{
+		// Do NOT create anything: a failed/incomplete search could create duplicates
+		storeSummaries.add(storeName + ": SKIPPED - product search failed or incomplete (see log)");
+	}
+	else
+	{
+		// ---------------------------------------------
+		// 6B. TARGET CUSTOM FIELD DEFINITIONS + CATEGORIES (once per store)
+		// ---------------------------------------------
+		targetFieldIDByAPI = Map();
+		targetFieldTypeByAPI = Map();
+		if(anyTargetProductID != "")
+		{
+			tSchemaResp = invokeurl
+			[
+				url :apiBase + "products/editpage?product_id=" + anyTargetProductID
+				type :GET
+				headers:targetHeaders
+				connection:"commerce_sync"
+			];
+			if(ifnull(tSchemaResp.get("code"),-1) == 0)
+			{
+				for each  schemaField in ifnull(tSchemaResp.get("custom_fields"),List())
+				{
+					schemaAPI = ifnull(schemaField.get("api_name"),"").toString();
+					schemaID = ifnull(schemaField.get("customfield_id"),ifnull(schemaField.get("field_id"),"")).toString();
+					if(schemaAPI != "" && schemaID != "")
+					{
+						targetFieldIDByAPI.put(schemaAPI,schemaID);
+						targetFieldTypeByAPI.put(schemaAPI,ifnull(schemaField.get("data_type"),"").toString());
+					}
+				}
+			}
+			else
+			{
+				info storeName + " FIELD DEFINITION FETCH FAILED:";
+				info tSchemaResp;
+			}
+		}
+		info storeName + " CUSTOM FIELD DEFINITIONS FOUND: " + targetFieldIDByAPI.size();
+		categoryIDByName = Map();
+		moreCat = true;
+		for each  cpg in categoryPageList
+		{
+			if(moreCat == true)
+			{
+				catResp = invokeurl
+				[
+					url :apiBase + "categories?per_page=200&page=" + cpg
+					type :GET
+					headers:targetHeaders
+					connection:"commerce_sync"
+				];
+				moreCat = false;
+				if(ifnull(catResp.get("code"),-1) == 0)
+				{
+					for each  tCat in ifnull(catResp.get("categories"),List())
+					{
+						tCatName = ifnull(tCat.get("category_name"),ifnull(tCat.get("name"),"")).toString().toLowerCase();
+						if(tCatName != "" && !categoryIDByName.containsKey(tCatName))
+						{
+							categoryIDByName.put(tCatName,ifnull(tCat.get("category_id"),"").toString());
+						}
+					}
+					if(catResp.get("page_context") != null)
+					{
+						moreCat = ifnull(catResp.get("page_context").get("has_more_page"),false);
+					}
+				}
+			}
+		}
+		// srcDocumentID -> new document ID in this store (avoids uploading the same file twice)
+		fileDocCache = Map();
+		productLines = List();
+		// =================================================
+		// 6C. SYNC EACH SOURCE PRODUCT (all variants)
+		// =================================================
+		for each  sp in srcProducts
+		{
+			spName = sp.get("name");
+			spSKUs = sp.get("skus");
+			targetProductID = "";
+			for each  s in spSKUs
+			{
+				if(targetProductID == "" && tgtProductBySKU.containsKey(s))
+				{
+					targetProductID = tgtProductBySKU.get(s);
+				}
+			}
+			if(isComposite == true && targetProductID == "")
+			{
+				// "Build with found items": components missing in the target are not created
+				productLines.add(spName + " (" + spSKUs + "): NOT IN " + storeName + " - not created");
+			}
+			else
+			{
+				targetFound = targetProductID != "";
+				// ---- Existing target product (variants, custom field values, images) ----
+				tExistingVariants = List();
+				tExistingValues = Map();
+				tExistingDocCount = 0;
+				if(targetFound == true)
+				{
+					tDetResp = invokeurl
+					[
+						url :apiBase + "products/editpage?product_id=" + targetProductID
+						type :GET
+						headers:targetHeaders
+						connection:"commerce_sync"
+					];
+					if(ifnull(tDetResp.get("code"),-1) == 0)
+					{
+						tDetProd = tDetResp.get("product");
+						tExistingVariants = ifnull(tDetProd.get("variants"),List());
+						tExistingDocCount = ifnull(tDetProd.get("documents"),List()).size();
+						for each  tev in tExistingVariants
+						{
+							tevValues = Map();
+							for each  tef in ifnull(tev.get("custom_fields"),List())
+							{
+								tevValues.put(ifnull(tef.get("api_name"),"").toString(),ifnull(tef.get("value"),"").toString());
+							}
+							tExistingValues.put(ifnull(tev.get("variant_id"),"").toString(),tevValues);
+						}
+					}
+					else
+					{
+						// can't see existing images -> don't upload, avoids duplicate images
+						tExistingDocCount = -1;
+						info storeName + " TARGET PRODUCT FETCH FAILED (" + targetProductID + "):";
+						info tDetResp;
+					}
+				}
+				tVariantIDBySKU = Map();
+				for each  tev in tExistingVariants
+				{
+					tVariantIDBySKU.put(ifnull(tev.get("sku"),"").toString(),ifnull(tev.get("variant_id"),"").toString());
+				}
+				// ---- Build variants ----
+				variantsList = List();
+				mappedAPIs = List();
+				missingAPIs = List();
+				fileFieldLog = List();
+				for each  sv in sp.get("variants")
+				{
+					svSKU = ifnull(sv.get("sku"),"").toString();
+					if(svSKU != "")
+					{
+						vm = Map();
+						vm.put("name",ifnull(sv.get("name"),spName).toString());
+						vm.put("sku",svSKU);
+						vm.put("rate",ifnull(sv.get("rate"),0));
+						vm.put("label_rate",ifnull(sv.get("label_rate"),0));
+						vm.put("status",ifnull(sv.get("status"),"active").toString());
+						vm.put("product_type",ifnull(sv.get("product_type"),"goods").toString());
+						vm.put("description",ifnull(sv.get("description"),"").toString());
+						vm.put("is_returnable",ifnull(sv.get("is_returnable"),sp.get("is_returnable")));
+						vm.put("is_cancellable",ifnull(sv.get("is_cancellable"),false));
+						svReturn = ifnull(sv.get("return_period_in_days"),"").toString();
+						if(svReturn.matches("[0-9]+"))
+						{
+							vm.put("return_period_in_days",svReturn.toLong());
+						}
+						for each  an in attrIndexes
+						{
+							optName = ifnull(sv.get("attribute_option_name" + an),"").toString();
+							if(optName != "" && sp.get("attribute_name" + an) != "")
+							{
+								vm.put("attribute_option_name" + an,optName);
+							}
+						}
+						svPkg = sv.get("package_details");
+						if(svPkg != null)
+						{
+							pkgMap = Map();
+							for each  pk in packageKeys
+							{
+								pkVal = ifnull(svPkg.get(pk),"").toString();
+								if(pkVal != "")
+								{
+									pkgMap.put(pk,pkVal);
+								}
+							}
+							pkgMap.put("weight_unit",ifnull(svPkg.get("weight_unit"),"kg"));
+							pkgMap.put("dimension_unit",ifnull(svPkg.get("dimension_unit"),"cm"));
+							vm.put("package_details",pkgMap);
+						}
+						tvID = ifnull(tVariantIDBySKU.get(svSKU),"").toString();
+						if(tvID != "")
+						{
+							vm.put("variant_id",tvID);
+						}
+						tvExisting = ifnull(tExistingValues.get(tvID),Map());
+						// ---- Custom fields of this variant ----
+						vCustomFields = List();
+						for each  sf in ifnull(sv.get("custom_fields"),List())
+						{
+							fieldAPI = ifnull(sf.get("api_name"),"").toString();
+							fieldValue = sf.get("value");
+							fieldValueText = ifnull(fieldValue,"").toString();
+							if(fieldAPI != "" && !syncFieldAPIs.contains(fieldAPI) && !skipFieldAPIs.contains(fieldAPI))
+							{
+								if(targetFieldIDByAPI.containsKey(fieldAPI))
+								{
+									fieldType = ifnull(targetFieldTypeByAPI.get(fieldAPI),"").toString();
+									if(fileFieldTypes.contains(fieldType))
+									{
+										existingTargetValue = ifnull(tvExisting.get(fieldAPI),"").toString();
+										newDocumentID = "";
+										if(fieldValueText == "")
+										{
+											fileFieldLog.add(svSKU + "/" + fieldAPI + ": source empty");
+										}
+										else if(existingTargetValue != "")
+										{
+											fileFieldLog.add(svSKU + "/" + fieldAPI + ": skipped, already has file " + existingTargetValue);
+										}
+										else if(fileDocCache.containsKey(fieldValueText))
+										{
+											newDocumentID = fileDocCache.get(fieldValueText);
+										}
+										else
+										{
+											sourceFileLabel = ifnull(sf.get("value_formatted"),"").toString();
+											sourceFile = invokeurl
+											[
+												url :docDownloadBaseURL + fieldValueText + "?organization_id=" + sourceOrgID + "&inline=true"
+												type :GET
+												headers:sourceHeaders
+												connection:"commerce_sync"
+											];
+											if(sourceFile == null)
+											{
+												fileFieldLog.add(svSKU + "/" + fieldAPI + ": source file download failed (" + fieldValueText + ")");
+											}
+											else
+											{
+												sourceFile.setParamName(docUploadParam);
+												if(sourceFileLabel != "")
+												{
+													sourceFile.setFileName(sourceFileLabel);
+												}
+												docUploadHeaders = Map();
+												docUploadHeaders.put("X-com-zoho-store-organizationid",targetOrgID);
+												docUploadResponse = invokeurl
+												[
+													url :docUploadURL
+													type :POST
+													headers:docUploadHeaders
+													files:sourceFile
+													connection:"commerce_sync"
+												];
+												info storeName + " FILE FIELD UPLOAD (" + svSKU + "/" + fieldAPI + "):";
+												info docUploadResponse;
+												if(ifnull(docUploadResponse.get("code"),-1) == 0 && docUploadResponse.get("documents") != null)
+												{
+													newDocumentID = ifnull(docUploadResponse.get("documents").get("document_id"),"").toString();
+												}
+												if(newDocumentID != "")
+												{
+													fileDocCache.put(fieldValueText,newDocumentID);
+												}
+												else
+												{
+													fileFieldLog.add(svSKU + "/" + fieldAPI + ": upload failed, see FILE FIELD UPLOAD log");
+												}
+											}
+										}
+										if(newDocumentID != "")
+										{
+											cfm = Map();
+											cfm.put("customfield_id",targetFieldIDByAPI.get(fieldAPI));
+											cfm.put("value",newDocumentID);
+											vCustomFields.add(cfm);
+											fileFieldLog.add(svSKU + "/" + fieldAPI + ": transferred -> " + newDocumentID);
+											if(!mappedAPIs.contains(fieldAPI))
+											{
+												mappedAPIs.add(fieldAPI);
+											}
+										}
+									}
+									else if(fieldType != "image")
+									{
+										if(fieldValue != null && fieldValueText != "" && fieldValueText != "[]")
+										{
+											cfm = Map();
+											cfm.put("customfield_id",targetFieldIDByAPI.get(fieldAPI));
+											cfm.put("value",fieldValue);
+											vCustomFields.add(cfm);
+											if(!mappedAPIs.contains(fieldAPI))
+											{
+												mappedAPIs.add(fieldAPI);
+											}
+										}
+									}
+								}
+								else if(!missingAPIs.contains(fieldAPI))
+								{
+									missingAPIs.add(fieldAPI);
+								}
+							}
+						}
+						// ---- v2.3: Buy Now link -> this variant on Checkout store ----
+						spHandle = ifnull(sp.get("url"),"").toString();
+						if(spHandle != "" && targetFieldIDByAPI.containsKey(productURLFieldAPI))
+						{
+							buyURL = checkoutProductBase + spHandle + "/" + sp.get("product_id");
+							srcVariantID = ifnull(sv.get("variant_id"),"").toString();
+							if(srcVariantID != "")
+							{
+								buyURL = buyURL + "?variant=" + srcVariantID;
+							}
+							cfm = Map();
+							cfm.put("customfield_id",targetFieldIDByAPI.get(productURLFieldAPI));
+							cfm.put("value",buyURL);
+							vCustomFields.add(cfm);
+							if(!mappedAPIs.contains(productURLFieldAPI))
+							{
+								mappedAPIs.add(productURLFieldAPI);
+							}
+						}
+						if(vCustomFields.size() > 0)
+						{
+							vm.put("custom_fields",vCustomFields);
+						}
+						variantsList.add(vm);
+					}
+				}
+				// ---- Variants that exist in target but were removed in source -> INACTIVE ----
+				inactivated = List();
+				for each  tev in tExistingVariants
+				{
+					tevSKU = ifnull(tev.get("sku"),"").toString();
+					if(!spSKUs.contains(tevSKU) && ifnull(tev.get("status"),"").toString() == "active")
+					{
+						oldVm = Map();
+						oldVm.put("variant_id",ifnull(tev.get("variant_id"),"").toString());
+						oldVm.put("name",ifnull(tev.get("name"),"").toString());
+						oldVm.put("sku",tevSKU);
+						oldVm.put("rate",ifnull(tev.get("rate"),0));
+						oldVm.put("status","inactive");
+						for each  an in attrIndexes
+						{
+							oldOpt = ifnull(tev.get("attribute_option_name" + an),"").toString();
+							if(oldOpt != "")
+							{
+								oldVm.put("attribute_option_name" + an,oldOpt);
+							}
+						}
+						variantsList.add(oldVm);
+						inactivated.add(tevSKU);
+					}
+				}
+				// ---- Product payload ----
+				productMap = Map();
+				productMap.put("name",spName);
+				productMap.put("url",sp.get("url"));
+				productMap.put("variant_type",sp.get("variant_type"));
+				productMap.put("product_short_description",sp.get("short"));
+				productMap.put("product_description",sp.get("desc"));
+				productMap.put("brand",sp.get("brand"));
+				productMap.put("seo_title",sp.get("seo_title"));
+				productMap.put("seo_keyword",sp.get("seo_keyword"));
+				productMap.put("seo_description",sp.get("seo_description"));
+				productMap.put("show_in_storefront",sp.get("show_in_storefront"));
+				productMap.put("is_returnable",sp.get("is_returnable"));
+				for each  an in attrIndexes
+				{
+					if(sp.get("attribute_name" + an) != "")
+					{
+						productMap.put("attribute_name" + an,sp.get("attribute_name" + an));
+					}
+				}
+				productMap.put("variants",variantsList);
+				spCatName = sp.get("category_name").toString().toLowerCase();
+				categoryMatched = spCatName != "" && categoryIDByName.containsKey(spCatName);
+				if(categoryMatched == true)
+				{
+					productMap.put("category_id",categoryIDByName.get(spCatName));
+				}
+				if(sp.get("tags").size() > 0)
+				{
+					productMap.put("tags",sp.get("tags"));
+				}
+				// ---- Create or update ----
+				resultingProductID = "";
+				syncAction = "CREATE";
+				savedProduct = null;
+				if(targetFound == true)
+				{
+					syncAction = "UPDATE";
+					saveResp = invokeurl
+					[
+						url :apiBase + "products/" + targetProductID
+						type :PUT
+						body:productMap.toString()
+						headers:targetWriteHeaders
+						connection:"commerce_sync"
+					];
+				}
+				else
+				{
+					saveResp = invokeurl
+					[
+						url :apiBase + "products"
+						type :POST
+						body:productMap.toString()
+						headers:targetWriteHeaders
+						connection:"commerce_sync"
+					];
+				}
+				info storeName + " " + syncAction + " RESPONSE (" + spName + "):";
+				info saveResp;
+				if(ifnull(saveResp.get("code"),-1) == 0)
+				{
+					savedProduct = saveResp.get("product");
+					resultingProductID = targetProductID;
+					if(savedProduct != null)
+					{
+						resultingProductID = ifnull(savedProduct.get("product_id"),targetProductID).toString();
+						// Refresh SKU -> variant map (new variants are needed for bundles)
+						for each  nv in ifnull(savedProduct.get("variants"),List())
+						{
+							nvSKU = ifnull(nv.get("sku"),"").toString();
+							if(nvSKU != "" && spSKUs.contains(nvSKU))
+							{
+								tgtProductBySKU.put(nvSKU,resultingProductID);
+								tgtVariantBySKU.put(nvSKU,ifnull(nv.get("variant_id"),"").toString());
+								tgtActiveBySKU.put(nvSKU,true);
+							}
+						}
+					}
+				}
+				// ---- Gallery (only if target has none) ----
+				galleryStatus = "";
+				srcDocs = sp.get("documents");
+				if(srcDocs.size() == 0)
+				{
+					galleryStatus = "NO SOURCE IMAGES";
+				}
+				else if(resultingProductID == "")
+				{
+					galleryStatus = "SKIPPED - no product ID";
+				}
+				else if(tExistingDocCount == -1)
+				{
+					galleryStatus = "SKIPPED - could not check existing images";
+				}
+				else if(tExistingDocCount > 0)
+				{
+					galleryStatus = "SKIPPED - already has " + tExistingDocCount + " image(s)";
+				}
+				else
+				{
+					gUp = 0;
+					gFail = 0;
+					for each  srcImg in srcDocs
+					{
+						srcImgID = ifnull(srcImg.get("document_id"),"").toString();
+						srcImgName = ifnull(srcImg.get("file_name"),"image").toString();
+						if(srcImgID != "")
+						{
+							imgFile = invokeurl
+							[
+								url :imageDownloadBase + srcImgID + ".zbfs?organization_id=" + sourceOrgID
+								type :GET
+								headers:sourceHeaders
+								connection:"commerce_sync"
+							];
+							if(imgFile != null)
+							{
+								imgFile.setParamName("image");
+								imgHeaders = Map();
+								imgHeaders.put("X-com-zoho-store-organizationid",targetOrgID);
+								imgResp = invokeurl
+								[
+									url :apiBase + "products/" + resultingProductID + "/images"
+									type :POST
+									headers:imgHeaders
+									files:imgFile
+									connection:"commerce_sync"
+								];
+								info storeName + " GALLERY IMAGE: " + srcImgName;
+								info imgResp;
+								if(ifnull(imgResp.get("code"),-1) == 0)
+								{
+									gUp = gUp + 1;
+								}
+								else
+								{
+									gFail = gFail + 1;
+								}
+							}
+							else
+							{
+								gFail = gFail + 1;
+								info storeName + " GALLERY IMAGE DOWNLOAD FAILED: " + srcImgName;
+							}
+						}
+					}
+					galleryStatus = "UPLOADED " + gUp + " / FAILED " + gFail;
+				}
+				// ---- Related items ----
+				recStatus = "NONE";
+				recPayload = List();
+				recMissing = List();
+				for each  recEntry in sp.get("recs")
+				{
+					recPID = ifnull(recEntry.get("recommended_product_id"),"").toString();
+					if(ifnull(recEntry.get("type"),"").toString() == "related_products" && recPID != "")
+					{
+						recSKU = ifnull(srcSKUByPID.get(recPID),"").toString();
+						recTarget = "";
+						if(recSKU != "")
+						{
+							recTarget = ifnull(tgtProductBySKU.get(recSKU),ifnull(tgtCompositeBySKU.get(recSKU),"")).toString();
+						}
+						if(recTarget != "")
+						{
+							recItem = Map();
+							recItem.put("recommended_product_id",recTarget);
+							recItem.put("order",ifnull(recEntry.get("order"),recPayload.size() + 1));
+							recPayload.add(recItem);
+						}
+						else
+						{
+							recMissing.add(ifnull(srcRecNameByPID.get(recPID),recPID) + " (" + recSKU + ")");
+						}
+					}
+				}
+				if(resultingProductID != "" && recPayload.size() > 0)
+				{
+					recBody = Map();
+					recBody.put("product_recommendations",recPayload);
+					recResp = invokeurl
+					[
+						url :apiBase + "products/manualrecommendations?recommendation_type=related_products&product_id=" + resultingProductID
+						type :PUT
+						body:recBody.toString()
+						headers:targetWriteHeaders
+						connection:"commerce_sync"
+					];
+					info storeName + " RELATED SAVE RESPONSE: " + recResp;
+					recStatus = "NOT SAVED";
+					if(ifnull(recResp.get("code"),-1) == 0)
+					{
+						recStatus = "SYNCED " + recPayload.size();
+					}
+				}
+				else if(recMissing.size() > 0)
+				{
+					recStatus = "NO MATCHING PRODUCTS";
+				}
+				resultText = syncAction + " OK";
+				if(resultingProductID == "")
+				{
+					resultText = syncAction + " FAILED";
+				}
+				info "------------------------------------";
+				info storeName + " | " + spName + " : " + resultText + " | product " + resultingProductID;
+				info "VARIANTS SENT: " + variantsList.size() + " | MARKED INACTIVE: " + inactivated;
+				info "CATEGORY: " + sp.get("category_name") + " | MATCHED: " + categoryMatched;
+				info "CUSTOM FIELDS MAPPED (" + mappedAPIs.size() + "): " + mappedAPIs;
+				if(!targetFieldIDByAPI.containsKey(productURLFieldAPI))
+				{
+					info "BUY NOW LINK NOT WRITTEN: field " + productURLFieldAPI + " does not exist in " + storeName + " - create it there.";
+				}
+				else if(ifnull(sp.get("url"),"").toString() == "")
+				{
+					info "BUY NOW LINK NOT WRITTEN: source product has no URL handle.";
+				}
+				else
+				{
+					info "BUY NOW LINK: " + checkoutProductBase + sp.get("url") + "/" + sp.get("product_id") + "?variant=<Checkout store variant id>";
+				}
+				info "FIELDS MISSING IN " + storeName + ": " + missingAPIs;
+				info "FILE CUSTOM FIELDS: " + fileFieldLog;
+				info "GALLERY: " + galleryStatus;
+				info "RELATED: " + recStatus + " | NOT IN " + storeName + ": " + recMissing;
+				productLines.add(spName + ": " + resultText + " | product " + resultingProductID + " | variants " + variantsList.size() + " | gallery " + galleryStatus + " | related " + recStatus);
+			}
+		}
+		// =================================================
+		// 6D. COMPOSITE ITEM (bundle)
+		// =================================================
+		compositeLine = "";
+		if(isComposite == true)
+		{
+			compName = ifnull(sourceComposite.get("name"),"").toString();
+			mappedItems = List();
+			compFound = List();
+			compMissing = List();
+			for each  comp in componentList
+			{
+				cSKU = comp.get("sku");
+				cVarID = ifnull(tgtVariantBySKU.get(cSKU),"").toString();
+				if(cSKU != "" && cVarID != "")
+				{
+					mItem = Map();
+					mItem.put("item_id",cVarID);
+					mItem.put("quantity",comp.get("quantity").toString());
+					mappedItems.add(mItem);
+					compFound.add(comp.get("name") + " (" + cSKU + ")");
+				}
+				else
+				{
+					compMissing.add(comp.get("name") + " (" + cSKU + ")");
+				}
+			}
+			if(mappedItems.size() == 0)
+			{
+				compositeLine = "BUNDLE SKIPPED - none of its components exist in " + storeName + ": " + compMissing;
+			}
+			else
+			{
+				tCompID = ifnull(tgtCompositeBySKU.get(compositeSKU),"").toString();
+				tCompExisting = Map();
+				tCompDocCount = 0;
+				if(tCompID != "")
+				{
+					tCompDetResp = invokeurl
+					[
+						url :apiBase + "compositeitems/" + tCompID
+						type :GET
+						headers:targetHeaders
+						connection:"commerce_sync"
+					];
+					if(ifnull(tCompDetResp.get("code"),-1) == 0 && tCompDetResp.get("composite_item") != null)
+					{
+						tCompDet = tCompDetResp.get("composite_item");
+						tCompDocCount = ifnull(tCompDet.get("documents"),List()).size();
+						for each  tef in ifnull(tCompDet.get("custom_fields"),List())
+						{
+							tCompExisting.put(ifnull(tef.get("api_name"),"").toString(),ifnull(tef.get("value"),"").toString());
+						}
+					}
+					else
+					{
+						tCompDocCount = -1;
+						info storeName + " TARGET COMPOSITE FETCH FAILED:";
+						info tCompDetResp;
+					}
+				}
+				// ---- Composite custom fields ----
+				cCustomFields = List();
+				cMapped = List();
+				cMissingAPIs = List();
+				cFileLog = List();
+				for each  sf in ifnull(sourceComposite.get("custom_fields"),List())
+				{
+					fieldAPI = ifnull(sf.get("api_name"),"").toString();
+					fieldValue = sf.get("value");
+					fieldValueText = ifnull(fieldValue,"").toString();
+					if(fieldAPI != "" && !syncFieldAPIs.contains(fieldAPI) && !skipFieldAPIs.contains(fieldAPI))
+					{
+						if(targetFieldIDByAPI.containsKey(fieldAPI))
+						{
+							fieldType = ifnull(targetFieldTypeByAPI.get(fieldAPI),"").toString();
+							if(fileFieldTypes.contains(fieldType))
+							{
+								existingTargetValue = ifnull(tCompExisting.get(fieldAPI),"").toString();
+								newDocumentID = "";
+								if(fieldValueText == "")
+								{
+									cFileLog.add(fieldAPI + ": source empty");
+								}
+								else if(existingTargetValue != "")
+								{
+									cFileLog.add(fieldAPI + ": skipped, already has file " + existingTargetValue);
+								}
+								else if(fileDocCache.containsKey(fieldValueText))
+								{
+									newDocumentID = fileDocCache.get(fieldValueText);
+								}
+								else
+								{
+									sourceFileLabel = ifnull(sf.get("value_formatted"),"").toString();
+									sourceFile = invokeurl
+									[
+										url :docDownloadBaseURL + fieldValueText + "?organization_id=" + sourceOrgID + "&inline=true"
+										type :GET
+										headers:sourceHeaders
+										connection:"commerce_sync"
+									];
+									if(sourceFile == null)
+									{
+										cFileLog.add(fieldAPI + ": source file download failed (" + fieldValueText + ")");
+									}
+									else
+									{
+										sourceFile.setParamName(docUploadParam);
+										if(sourceFileLabel != "")
+										{
+											sourceFile.setFileName(sourceFileLabel);
+										}
+										docUploadHeaders = Map();
+										docUploadHeaders.put("X-com-zoho-store-organizationid",targetOrgID);
+										docUploadResponse = invokeurl
+										[
+											url :docUploadURL
+											type :POST
+											headers:docUploadHeaders
+											files:sourceFile
+											connection:"commerce_sync"
+										];
+										info storeName + " COMPOSITE FILE FIELD UPLOAD (" + fieldAPI + "):";
+										info docUploadResponse;
+										if(ifnull(docUploadResponse.get("code"),-1) == 0 && docUploadResponse.get("documents") != null)
+										{
+											newDocumentID = ifnull(docUploadResponse.get("documents").get("document_id"),"").toString();
+										}
+										if(newDocumentID != "")
+										{
+											fileDocCache.put(fieldValueText,newDocumentID);
+										}
+										else
+										{
+											cFileLog.add(fieldAPI + ": upload failed");
+										}
+									}
+								}
+								if(newDocumentID != "")
+								{
+									cfm = Map();
+									cfm.put("customfield_id",targetFieldIDByAPI.get(fieldAPI));
+									cfm.put("value",newDocumentID);
+									cCustomFields.add(cfm);
+									cMapped.add(fieldAPI);
+									cFileLog.add(fieldAPI + ": transferred -> " + newDocumentID);
+								}
+							}
+							else if(fieldType != "image")
+							{
+								if(fieldValue != null && fieldValueText != "" && fieldValueText != "[]")
+								{
+									cfm = Map();
+									cfm.put("customfield_id",targetFieldIDByAPI.get(fieldAPI));
+									cfm.put("value",fieldValueText);
+									cCustomFields.add(cfm);
+									cMapped.add(fieldAPI);
+								}
+							}
+						}
+						else
+						{
+							cMissingAPIs.add(fieldAPI);
+						}
+					}
+				}
+				// ---- Composite payload ----
+				compMap = Map();
+				compMap.put("name",compName);
+				compMap.put("sku",compositeSKU);
+				compMap.put("combo_type",ifnull(sourceComposite.get("combo_type"),"assembly").toString());
+				compMap.put("item_type",ifnull(sourceComposite.get("item_type"),"inventory").toString());
+				compMap.put("mapped_items",mappedItems);
+				compUnit = ifnull(sourceComposite.get("unit"),"").toString();
+				if(compUnit != "")
+				{
+					compMap.put("unit",compUnit);
+				}
+				compMap.put("url",ifnull(sourceComposite.get("url"),"").toString());
+				compMap.put("brand",ifnull(sourceComposite.get("brand"),"").toString());
+				compDesc = ifnull(sourceComposite.get("product_description"),"").toString();
+				compDesc = compDesc.replaceAll("src=\"/products/","src=\"https://checkout-store.example.com/products/");
+				compMap.put("product_description",compDesc);
+				compMap.put("product_short_description",ifnull(sourceComposite.get("product_short_description"),"").toString());
+				compMap.put("seo_title",ifnull(sourceComposite.get("seo_title"),"").toString());
+				compMap.put("seo_keyword",ifnull(sourceComposite.get("seo_keyword"),"").toString());
+				compMap.put("seo_description",ifnull(sourceComposite.get("seo_description"),"").toString());
+				compMap.put("show_in_storefront",ifnull(sourceComposite.get("show_in_storefront"),true));
+				compMap.put("is_returnable",ifnull(sourceComposite.get("is_returnable"),false));
+				compRate = ifnull(sourceComposite.get("rate"),0);
+				compLabelRate = ifnull(sourceComposite.get("label_rate"),"").toString();
+				compPkg = sourceComposite.get("package_details");
+				if(compPkg != null)
+				{
+					cPkgMap = Map();
+					for each  pk in packageKeys
+					{
+						pkVal = ifnull(compPkg.get(pk),"").toString();
+						if(pkVal != "")
+						{
+							cPkgMap.put(pk,pkVal);
+						}
+					}
+					if(cPkgMap.size() > 0)
+					{
+						compMap.put("package_details",cPkgMap);
+					}
+				}
+				compCatName = ifnull(sourceComposite.get("category_name"),"").toString().toLowerCase();
+				compCatMatched = compCatName != "" && categoryIDByName.containsKey(compCatName);
+				if(compCatMatched == true)
+				{
+					compMap.put("category_id",categoryIDByName.get(compCatName));
+				}
+				compTags = List();
+				for each  ct in ifnull(sourceComposite.get("product_tags"),List())
+				{
+					ctName = ct;
+					if(ct.toString().startsWith("{"))
+					{
+						ctName = ifnull(ct.get("tag_name"),"");
+					}
+					if(ctName.toString() != "")
+					{
+						compTags.add(ctName.toString());
+					}
+				}
+				if(compTags.size() > 0)
+				{
+					compMap.put("product_tags",compTags);
+				}
+				// ---- v2.3: Buy Now link -> the bundle on Checkout store ----
+				compHandle = ifnull(sourceComposite.get("url"),"").toString();
+				if(compHandle != "" && targetFieldIDByAPI.containsKey(productURLFieldAPI))
+				{
+					cfm = Map();
+					cfm.put("customfield_id",targetFieldIDByAPI.get(productURLFieldAPI));
+					cfm.put("value",checkoutProductBase + compHandle + "/" + ifnull(sourceComposite.get("composite_item_id"),triggerID).toString());
+					cCustomFields.add(cfm);
+					cMapped.add(productURLFieldAPI);
+				}
+				if(cCustomFields.size() > 0)
+				{
+					compMap.put("custom_fields",cCustomFields);
+				}
+				// ---- Create or update composite ----
+				compAction = "CREATE";
+				resultingCompID = "";
+				if(tCompID != "")
+				{
+					compAction = "UPDATE";
+					compMap.put("rate",compRate);
+					if(compLabelRate != "")
+					{
+						compMap.put("label_rate",compLabelRate.toDecimal());
+					}
+					compSaveResp = invokeurl
+					[
+						url :apiBase + "compositeitems/" + tCompID
+						type :PUT
+						body:compMap.toString()
+						headers:targetWriteHeaders
+						connection:"commerce_sync"
+					];
+				}
+				else
+				{
+					compMap.put("rate",compRate.toString());
+					if(compLabelRate != "")
+					{
+						compMap.put("label_rate",compLabelRate);
+					}
+					compSaveResp = invokeurl
+					[
+						url :apiBase + "compositeitems"
+						type :POST
+						body:compMap.toString()
+						headers:targetWriteHeaders
+						connection:"commerce_sync"
+					];
+				}
+				info storeName + " COMPOSITE " + compAction + " RESPONSE:";
+				info compSaveResp;
+				if(ifnull(compSaveResp.get("code"),-1) == 0)
+				{
+					resultingCompID = tCompID;
+					if(compSaveResp.get("composite_item") != null)
+					{
+						resultingCompID = ifnull(compSaveResp.get("composite_item").get("composite_item_id"),tCompID).toString();
+					}
+				}
+				// ---- Composite gallery (only if target has none) ----
+				cGalleryStatus = "";
+				cSrcDocs = ifnull(sourceComposite.get("documents"),List());
+				if(cSrcDocs.size() == 0)
+				{
+					cGalleryStatus = "NO SOURCE IMAGES";
+				}
+				else if(resultingCompID == "")
+				{
+					cGalleryStatus = "SKIPPED - no composite ID";
+				}
+				else if(tCompDocCount == -1)
+				{
+					cGalleryStatus = "SKIPPED - could not check existing images";
+				}
+				else if(tCompDocCount > 0)
+				{
+					cGalleryStatus = "SKIPPED - already has " + tCompDocCount + " image(s)";
+				}
+				else
+				{
+					cgUp = 0;
+					cgFail = 0;
+					for each  srcImg in cSrcDocs
+					{
+						srcImgID = ifnull(srcImg.get("document_id"),"").toString();
+						srcImgName = ifnull(srcImg.get("file_name"),"image").toString();
+						if(srcImgID != "")
+						{
+							imgFile = invokeurl
+							[
+								url :imageDownloadBase + srcImgID + ".zbfs?organization_id=" + sourceOrgID
+								type :GET
+								headers:sourceHeaders
+								connection:"commerce_sync"
+							];
+							if(imgFile != null)
+							{
+								imgFile.setParamName("image");
+								imgHeaders = Map();
+								imgHeaders.put("X-com-zoho-store-organizationid",targetOrgID);
+								imgResp = invokeurl
+								[
+									url :apiBase + compositeImageUploadPath + resultingCompID + "/images"
+									type :POST
+									headers:imgHeaders
+									files:imgFile
+									connection:"commerce_sync"
+								];
+								info storeName + " COMPOSITE GALLERY IMAGE: " + srcImgName;
+								info imgResp;
+								if(ifnull(imgResp.get("code"),-1) == 0)
+								{
+									cgUp = cgUp + 1;
+								}
+								else
+								{
+									cgFail = cgFail + 1;
+								}
+							}
+							else
+							{
+								cgFail = cgFail + 1;
+							}
+						}
+					}
+					cGalleryStatus = "UPLOADED " + cgUp + " / FAILED " + cgFail;
+				}
+				// ---- Composite related items ----
+				cRecStatus = "NONE";
+				cRecPayload = List();
+				for each  recEntry in ifnull(sourceComposite.get("product_recommendations"),List())
+				{
+					recPID = ifnull(recEntry.get("recommended_product_id"),"").toString();
+					if(ifnull(recEntry.get("type"),"").toString() == "related_products" && recPID != "")
+					{
+						recSKU = ifnull(srcSKUByPID.get(recPID),"").toString();
+						if(recSKU != "")
+						{
+							recTarget = ifnull(tgtProductBySKU.get(recSKU),ifnull(tgtCompositeBySKU.get(recSKU),"")).toString();
+							if(recTarget != "")
+							{
+								recItem = Map();
+								recItem.put("recommended_product_id",recTarget);
+								recItem.put("order",ifnull(recEntry.get("order"),cRecPayload.size() + 1));
+								cRecPayload.add(recItem);
+							}
+						}
+					}
+				}
+				if(resultingCompID != "" && cRecPayload.size() > 0)
+				{
+					recBody = Map();
+					recBody.put("product_recommendations",cRecPayload);
+					recResp = invokeurl
+					[
+						url :apiBase + "products/manualrecommendations?recommendation_type=related_products&product_id=" + resultingCompID
+						type :PUT
+						body:recBody.toString()
+						headers:targetWriteHeaders
+						connection:"commerce_sync"
+					];
+					info storeName + " COMPOSITE RELATED SAVE RESPONSE: " + recResp;
+					cRecStatus = "NOT SAVED";
+					if(ifnull(recResp.get("code"),-1) == 0)
+					{
+						cRecStatus = "SYNCED " + cRecPayload.size();
+					}
+				}
+				compResult = "BUNDLE " + compAction + " OK";
+				if(resultingCompID == "")
+				{
+					compResult = "BUNDLE " + compAction + " FAILED";
+				}
+				info "------------------------------------";
+				info storeName + " | " + compName + " : " + compResult + " | composite " + resultingCompID;
+				info "COMPONENTS USED (" + compFound.size() + "): " + compFound;
+				info "COMPONENTS MISSING IN " + storeName + " (" + compMissing.size() + "): " + compMissing;
+				info "CATEGORY MATCHED: " + compCatMatched + " | CUSTOM FIELDS MAPPED (" + cMapped.size() + ") | MISSING: " + cMissingAPIs;
+				info "FILE CUSTOM FIELDS: " + cFileLog;
+				info "GALLERY: " + cGalleryStatus + " | RELATED: " + cRecStatus;
+				compositeLine = compResult + " | composite " + resultingCompID + " | components " + compFound.size() + "/" + componentList.size() + " | gallery " + cGalleryStatus;
+				if(compMissing.size() > 0)
+				{
+					compositeLine = compositeLine + " | MISSING: " + compMissing;
+				}
+			}
+		}
+		storeSummaries.add("[" + storeName + "]");
+		for each  pl in productLines
+		{
+			storeSummaries.add("   " + pl);
+		}
+		if(compositeLine != "")
+		{
+			storeSummaries.add("   " + compositeLine);
+		}
+	}
+}
+// =====================================================
+// 7. OVERALL SUMMARY
+// =====================================================
+info "====================================";
+info "MULTI-STORE SYNC FINISHED";
+info "TRIGGER ID: " + triggerID + " | TYPE: " + if(isComposite,"COMPOSITE","PRODUCT");
+if(isComposite == true)
+{
+	info "BUNDLE: " + ifnull(sourceComposite.get("name"),"") + " | SKU: " + compositeSKU + " | COMPONENTS: " + componentList.size();
+}
+for each  line in storeSummaries
+{
+	info line;
+}
+info "STOCK SYNC: NOT PERFORMED";
+info "====================================";

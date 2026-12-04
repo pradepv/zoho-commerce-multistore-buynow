@@ -1,0 +1,162 @@
+<script>
+/* External Buy Now receiver (v2: main product + ticked add-ons)
+   Opened as  <product page>#ap_buynow=1&qty=N[&addons=<url>|<qty>,<url>|<qty>]
+   (hash, so Zoho doesn't reject it)
+   → adds the product (the ?variant= one if present, else the page's selected variant)
+     and every add-on to ONE separate buy-now cart, then goes straight to checkout.
+   Add-on variant: ?variant= in its URL, else read from that product page (same store).
+   The shopper's normal cart (zcid) is left untouched. Links without "addons" work as before. */
+(function () {
+  var hp;
+  try { hp = new URLSearchParams(String(location.hash || '').replace(/^#/, '')); } catch (e) { return; }
+  if (hp.get('ap_buynow') !== '1') return;
+  function clampQty(v) { return Math.min(999, Math.max(1, parseInt(v, 10) || 1)); }
+  var qty = clampQty(hp.get('qty'));
+  var urlVariant = '';
+  try { urlVariant = new URLSearchParams(location.search).get('variant') || ''; } catch (e) {}
+
+  /* add-ons: "<url>|<qty>,<url>|<qty>" (URLSearchParams has already decoded it) */
+  var addons = [];
+  String(hp.get('addons') || '').split(',').forEach(function (part) {
+    part = part.trim();
+    if (!part) return;
+    var i = part.lastIndexOf('|');
+    var u = i > -1 ? part.slice(0, i) : part;
+    var q = i > -1 ? part.slice(i + 1) : '1';
+    if (u) addons.push({ url: u, qty: clampQty(q) });
+  });
+
+  /* ---------- cookies (same rules as Zoho's buy-now snippet) ---------- */
+  function getCookie(n) { var m = document.cookie.match(new RegExp('(?:^|; )' + n + '=([^;]*)')); return m ? decodeURIComponent(m[1]) : null; }
+  function setCookie(n, v, days) { var d = new Date(); d.setTime(d.getTime() + days * 864e5); document.cookie = n + '=' + v + ';expires=' + d.toUTCString() + ';domain=' + document.domain + ';path=/'; }
+  function delCookie(n) { document.cookie = n + '=;expires=Thu, 01-Jan-70 00:00:01 GMT;domain=' + document.domain + ';path=/;'; }
+
+  /* ---------- "Taking you to checkout" overlay ---------- */
+  var ov = document.createElement('div');
+  ov.setAttribute('style', 'position:fixed;inset:0;z-index:2147483647;background:rgba(255,255,255,.96);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;font:600 15px/1.4 sans-serif;color:#222;text-align:center;padding:20px');
+  ov.innerHTML = '<div id="apbn-spin" style="width:42px;height:42px;border:3px solid #e5e5e5;border-top-color:#d3222a;border-radius:50%;animation:apbn-spin .8s linear infinite"></div><div id="apbn-msg">You will be redirected to the checkout store, to complete your purchase securely...</div><style>@keyframes apbn-spin{to{transform:rotate(360deg)}}</style>';
+  function mount() { if (!ov.parentNode) (document.body || document.documentElement).appendChild(ov); }
+  mount();
+
+  function cleanUrl() {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+  }
+  function fail(msg) {
+    cleanUrl();
+    var m = ov.querySelector('#apbn-msg');
+    if (m) m.textContent = msg || 'Sorry, this item could not be added. Please use the buttons on this page.';
+    var spin = ov.querySelector('#apbn-spin'); if (spin) spin.style.display = 'none';
+    setTimeout(function () { if (ov.parentNode) ov.parentNode.removeChild(ov); }, 2500);
+  }
+
+  /* ---------- keep the shopper's normal cart separate (same as Zoho's snippet) ---------- */
+  var zcid = getCookie('zcid');
+  if (zcid) delCookie('zcid');
+  var restored = false;
+  function restoreZcid() { if (!restored && zcid) setCookie('zcid', zcid, 734); restored = true; }
+
+  /* ---------- one addToCart call → cart_details ---------- */
+  function apiAdd(variantId, q, cartId) {
+    var params = { product_variant_id: variantId, quantity: q };
+    if (cartId) params.cart_id = cartId;
+    if (getCookie('zcid')) delCookie('zcid');
+    return fetch(location.origin + '/store-user/api/v1/cart/addToCart', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-ZCSRF-TOKEN': 'csrfp=' + getCookie('csrfc') },
+      body: JSON.stringify(params)
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (res) { return (res && res.cart_details) || {}; });
+  }
+  function isStale(cd) { return cd.code === -1 || cd.code === 1002 || cd.code === 253916; }
+
+  /* main item: reuses the buy-now cart; a stale cart is dropped and retried once with a fresh one */
+  function addMain(variantId) {
+    var bnCart = getCookie('zcid_buy_now');
+    return apiAdd(variantId, qty, bnCart || '').then(function (cd) {
+      if (cd.items && cd.cart_id) return cd;
+      if (bnCart && isStale(cd)) {
+        delCookie('zcid_buy_now');
+        return apiAdd(variantId, qty, '');
+      }
+      return cd;
+    });
+  }
+
+  /* ---------- add-on URL → variant id (same store) ---------- */
+  function variantFromHtml(html) {
+    try {
+      var doc = new DOMParser().parseFromString(html, 'text/html');
+      var box = doc.querySelector('[data-zs-product-id]');
+      var vEl = box && box.querySelector('[data-zs-product-variant-id]');
+      var vid = vEl && vEl.getAttribute('data-zs-product-variant-id');
+      if (vid && vid !== '-1') return vid;
+    } catch (e) {}
+    var m = html.match(/"initial_variant"\s*:\s*\{[^{}]*?"id"\s*:\s*"?(\d{6,})/) ||
+            html.match(/data-zs-product-variant-id="(\d{6,})"/);
+    return m ? m[1] : '';
+  }
+  function addonVariant(u) {
+    var url;
+    try { url = new URL(u, location.origin); } catch (e) { return Promise.resolve(''); }
+    var v = url.searchParams.get('variant');
+    if (v) return Promise.resolve(v);
+    /* always ask THIS origin (www / non-www links still work) */
+    return fetch(location.origin + url.pathname + url.search, { credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.text() : ''; })
+      .then(function (html) { return html ? variantFromHtml(html) : ''; })
+      .catch(function () { return ''; });
+  }
+
+  /* add-ons one after another into the same cart; one that fails is skipped */
+  function addAddons(cartId) {
+    var chain = Promise.resolve();
+    var skipped = 0;
+    addons.forEach(function (a) {
+      chain = chain.then(function () {
+        return addonVariant(a.url).then(function (vid) {
+          if (!vid) { skipped++; return; }
+          return apiAdd(vid, a.qty, cartId).then(function (cd) {
+            if (!(cd.items && cd.cart_id)) skipped++;
+          }, function () { skipped++; });
+        });
+      });
+    });
+    return chain.then(function () { return skipped; });
+  }
+
+  function run(variantId) {
+    addMain(variantId)
+      .then(function (cd) {
+        if (!(cd.items && cd.cart_id)) { restoreZcid(); fail(cd.message); return; }
+        var cartId = cd.cart_id;
+        setCookie('zcid_buy_now', cartId, 734);
+        return addAddons(cartId).then(function (skipped) {
+          restoreZcid();
+          if (skipped && window.console) console.warn('[ap_buynow] add-ons skipped:', skipped);
+          location.replace(location.origin + '/checkout?checkout_id=' + cartId);
+        });
+      })
+      .catch(function () { restoreZcid(); fail(); });
+  }
+
+  /* ---------- variant: ?variant= from the link, else the page's selected variant ---------- */
+  var tries = 0;
+  function start() {
+    mount();
+    if (urlVariant) { run(urlVariant); return; }
+    var box = document.querySelector('[data-zs-product-id]');
+    var vEl = box && box.querySelector('[data-zs-product-variant-id]');
+    var vid = vEl && vEl.getAttribute('data-zs-product-variant-id');
+    if (!vid || vid === '-1') {
+      if (++tries < 40) { setTimeout(start, 250); return; }
+      restoreZcid();
+      fail('Please choose an option and use the buttons on this page.');
+      return;
+    }
+    run(vid);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+})();
+</script>
